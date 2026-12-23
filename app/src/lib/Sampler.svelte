@@ -2,8 +2,9 @@
   // The sampler strip: eight one-shot slots in one slim row at the top of
   // the library, shown when asked for (or when a controller plays a
   // sample). A slot plays from the top on press and ⇧-click stops it.
-  // Clicking an empty slot asks for a sound file; a library track dropped
-  // on a slot goes in it too.
+  // Clicking an empty slot asks for a sound file, and a filled one shows a
+  // swap button on hover that does the same; a library track dropped on a
+  // slot goes in it too.
   import Knob from './Knob.svelte';
   import { tip, tipText } from './tooltip.svelte.js';
   import { openMenu } from './menu.svelte.js';
@@ -65,7 +66,7 @@
     if (sampler.loading[i]) return 'Loading…';
     if (!s) return tipText(`Slot ${i + 1} is empty`, '', 'click to choose a sound, or drag a track here');
     const d = live(i)?.duration;
-    return tipText(`${s.title}${d ? `, ${len(d)}` : ''}`, '', 'click to play, ⇧-click to stop');
+    return tipText(`${s.title}${d ? `, ${len(d)}` : ''}`, '', 'click to play, ⇧-click to stop, right-click for more');
   };
   function menu(e, i) {
     const s = sampler.slots[i];
@@ -92,6 +93,7 @@
     {#each slots as i}
       {@const s = sampler.slots[i]}
       {@const l = live(i)}
+      <div class="cell">
       <button class="slot" class:set={!!s} class:playing={l?.playing}
         aria-label={s ? `Slot ${i + 1}, ${s.title}${l?.playing ? ', playing' : ''}` : `Slot ${i + 1}, empty, choose a sound`}
         style:--p={l?.playing ? l.progress : 0}
@@ -101,6 +103,13 @@
         <span class="name">{sampler.loading[i] ? 'Loading…' : (s?.title ?? 'Add sound')}</span>
         {#if l?.playing}<i class="bar" aria-hidden="true"></i>{/if}
       </button>
+      {#if s && !sampler.loading[i]}
+        <button class="swap" aria-label={`Change the sound in slot ${i + 1}`} onclick={() => choose(i)}
+          use:tip={() => tipText('Change sound', '', 'choose a file, or drag a track onto the slot')}>
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4.5h7M7 2.5l2 2-2 2M10 7.5H3M5 5.5l-2 2 2 2" /></svg>
+        </button>
+      {/if}
+      </div>
     {/each}
   </div>
   <!-- #67 / #66 (UI audit flags): sampler-strip's smaller dial fits the strip; knob-rings' quieter ring. -->
@@ -139,6 +148,11 @@
     display: grid;
     grid-template-columns: repeat(8, minmax(0, 1fr));
     gap: 8px;
+  }
+  .cell {
+    position: relative;
+    min-width: 0;
+    display: grid;
   }
   .slot {
     position: relative;
@@ -192,6 +206,48 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+  /* Swaps a filled slot's sound for a file, shown while the slot is hovered or focused. */
+  .swap {
+    position: absolute;
+    top: 50%;
+    right: 4px;
+    width: 20px;
+    height: 20px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: var(--hover);
+    color: var(--fg-2);
+    opacity: 0;
+    transform: translateY(-50%);
+    transition: opacity 0.12s;
+  }
+  .cell:hover .swap,
+  .cell:focus-within .swap {
+    opacity: 1;
+  }
+  .swap:hover {
+    color: var(--fg);
+  }
+  .swap:active {
+    background: var(--sel);
+  }
+  .swap svg {
+    width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  /* Room for the swap button, so a long name stops short of it. */
+  .cell:hover .slot.set,
+  .cell:focus-within .slot.set {
+    padding-right: 28px;
   }
   /* How far through the sample is, as a hairline along the bottom. */
   .bar {
