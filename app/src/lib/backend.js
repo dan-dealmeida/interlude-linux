@@ -63,10 +63,12 @@ async function createTauriBackend() {
     stopRecording: () => invoke('stop_recording'),
     /** Stops waiting for a disconnected audio device and uses the system default. */
     useDefaultOutput: () => invoke('use_default_output'),
-    /** Output devices plugged in, and the saved choice (null for automatic). @returns {Promise<{ devices: string[], choice: string | null }>} */
+    /** Output devices plugged in, and the saved choice (null for automatic). @returns {Promise<{ devices: string[], choice: string | null, pcMaster: boolean }>} */
     audioOutputs: () => invoke('audio_outputs'),
     /** Plays the master through `device` (null for automatic) and remembers it. @returns {Promise<string>} the device now playing */
     setAudioOutput: (device) => invoke('set_audio_output', { device }),
+    /** Mirrors the master mix to the PC's default audio output alongside a controller. @returns {Promise<string | null>} */
+    setPcMaster: (enabled) => invoke('set_pc_master', { enabled }),
     /** Puts a file in a sampler slot. @returns {Promise<number>} its length in seconds */
     loadSample: (slot, path) => invoke('load_sample', { slot, path }),
     /** The sounds that ship with the app, in slot order. @returns {Promise<{ path: string, title: string }[]>} */

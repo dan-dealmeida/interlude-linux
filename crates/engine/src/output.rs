@@ -70,11 +70,17 @@ pub enum OutputTarget {
 }
 
 type Reply = mpsc::Sender<Result<String, String>>;
+type MirrorReply = mpsc::Sender<Result<Option<String>, String>>;
+type MirrorTx = Arc<Mutex<Option<rtrb::Producer<f32>>>>;
 
 enum Msg {
     /// Play through `target`. The reply, if any, gets the device's name, or
     /// why it couldn't be opened (the output then stays where it was).
     Use(OutputTarget, Option<Reply>),
+    /// Mirror the master mix to the system's default output alongside a
+    /// non-default primary device (e.g. PC speakers while cueing on a DJ
+    /// controller's headphones).
+    SetPcMaster(bool, Option<MirrorReply>),
 }
 
 /// The names of the output devices on the system, as
@@ -177,6 +183,19 @@ impl AudioOutput {
         let tx = self.msgs.as_ref().ok_or("audio output stopped")?;
         let (reply, answer) = mpsc::channel();
         tx.send(Msg::Use(target, Some(reply)))
+            .map_err(|_| "audio output stopped")?;
+        answer
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "the audio device didn't answer".to_string())?
+    }
+
+    /// Mirrors the master mix to the PC's default audio output while playing
+    /// through a separate DJ controller sound card. Returns the mirror device
+    /// name when active, or `None` when disabled or unnecessary.
+    pub fn set_pc_master(&self, enabled: bool) -> Result<Option<String>, String> {
+        let tx = self.msgs.as_ref().ok_or("audio output stopped")?;
+        let (reply, answer) = mpsc::channel();
+        tx.send(Msg::SetPcMaster(enabled, Some(reply)))
             .map_err(|_| "audio output stopped")?;
         answer
             .recv_timeout(Duration::from_secs(10))
@@ -327,6 +346,7 @@ fn open(
     engine: &Arc<Mutex<Engine>>,
     stats: &Arc<Stats>,
     preferred: &[String],
+    mirror_tx: &MirrorTx,
 ) -> Result<Live, OutputError> {
     let default = device
         .default_output_config()
@@ -352,6 +372,7 @@ fn open(
         wanted,
         engine,
         stats,
+        mirror_tx,
     ) {
         Err(e) if wanted != cpal::BufferSize::Default => {
             eprintln!("audio: {wanted:?} refused ({e}); using the device default");
@@ -363,6 +384,7 @@ fn open(
                 cpal::BufferSize::Default,
                 engine,
                 stats,
+                mirror_tx,
             )
         }
         r => r,
@@ -376,12 +398,14 @@ fn open(
             cpal::BufferSize::Default,
             engine,
             stats,
+            mirror_tx,
         )
     } else {
         res
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -391,6 +415,7 @@ fn build_typed<T>(
     stats: Arc<Stats>,
     callbacks: Arc<AtomicU64>,
     event: Arc<AtomicU8>,
+    mirror_tx: MirrorTx,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -432,6 +457,15 @@ where
                 let (m, c) = (&mut master[..frames * 2], &mut cue[..frames * 2]);
                 engine.process(m, c);
                 engine.meter_master(m);
+                if let Ok(mut guard) = mirror_tx.try_lock() {
+                    if let Some(prod) = guard.as_mut() {
+                        for &s in m.iter() {
+                            if prod.push(s).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
                 for (i, f) in out.chunks_exact_mut(ch).enumerate() {
                     f.fill(T::EQUILIBRIUM);
                     f[0] = T::from_sample(m[i * 2].clamp(-1.0, 1.0));
@@ -460,6 +494,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_with(
     device: &cpal::Device,
     channels: u16,
@@ -468,6 +503,7 @@ fn open_with(
     buffer_size: cpal::BufferSize,
     engine: &Arc<Mutex<Engine>>,
     stats: &Arc<Stats>,
+    mirror_tx: &MirrorTx,
 ) -> Result<Live, OutputError> {
     let config = cpal::StreamConfig {
         channels,
@@ -489,6 +525,7 @@ fn open_with(
             stats.clone(),
             callbacks.clone(),
             event.clone(),
+            mirror_tx.clone(),
         ),
         cpal::SampleFormat::I16 => build_typed::<i16>(
             device,
@@ -499,6 +536,7 @@ fn open_with(
             stats.clone(),
             callbacks.clone(),
             event.clone(),
+            mirror_tx.clone(),
         ),
         cpal::SampleFormat::I32 => build_typed::<i32>(
             device,
@@ -509,6 +547,7 @@ fn open_with(
             stats.clone(),
             callbacks.clone(),
             event.clone(),
+            mirror_tx.clone(),
         ),
         cpal::SampleFormat::I24 => build_typed::<cpal::I24>(
             device,
@@ -519,6 +558,7 @@ fn open_with(
             stats.clone(),
             callbacks.clone(),
             event.clone(),
+            mirror_tx.clone(),
         ),
         _ => build_typed::<f32>(
             device,
@@ -529,6 +569,7 @@ fn open_with(
             stats.clone(),
             callbacks.clone(),
             event.clone(),
+            mirror_tx.clone(),
         ),
     }
     .map_err(|e| OutputError::Device(e.to_string()))?;
@@ -543,6 +584,119 @@ fn open_with(
         callbacks,
         event,
     })
+}
+
+/// Secondary stream mirroring the master mix to the PC's default audio output.
+struct Mirror {
+    _stream: cpal::Stream,
+    name: String,
+}
+
+fn build_mirror_typed<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: u16,
+    mut cons: rtrb::Consumer<f32>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let ch = channels as usize;
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], _| {
+            let frames = data.len() / ch.max(1);
+            let needed = frames * 2;
+            // Keep mirror tightly synced with the primary controller clock:
+            // discard oldest excess samples if clock drift builds a queue.
+            let max_queued = (needed * 4).max(1024);
+            let avail = cons.slots();
+            if avail > max_queued {
+                let drop_n = (avail - needed * 2) & !1;
+                for _ in 0..drop_n {
+                    let _ = cons.pop();
+                }
+            }
+            for f in data.chunks_exact_mut(ch) {
+                let l = cons.pop().unwrap_or(0.0);
+                let r = cons.pop().unwrap_or(0.0);
+                f.fill(T::EQUILIBRIUM);
+                if ch == 1 {
+                    f[0] = T::from_sample(((l + r) * 0.5).clamp(-1.0, 1.0));
+                } else {
+                    f[0] = T::from_sample(l.clamp(-1.0, 1.0));
+                    f[1] = T::from_sample(r.clamp(-1.0, 1.0));
+                }
+            }
+        },
+        |err| eprintln!("audio mirror error: {err}"),
+        None,
+    )
+}
+
+fn open_mirror(
+    host: &cpal::Host,
+    sample_rate: u32,
+    primary_id: &Option<cpal::DeviceId>,
+    primary_name: &str,
+    mirror_tx: &MirrorTx,
+) -> Result<Option<Mirror>, String> {
+    let Some(dev) = host.default_output_device() else {
+        return Ok(None);
+    };
+    let dev_name = label(&dev);
+    if (primary_id.is_some() && dev.id().ok() == *primary_id) || dev_name == primary_name {
+        return Ok(None);
+    }
+    let default_cfg = dev
+        .default_output_config()
+        .map_err(|e| format!("can't inspect PC audio output {dev_name}: {e}"))?;
+    let channels = default_cfg.channels().min(2).max(1);
+    let sample_format = default_cfg.sample_format();
+    let wanted = buffer_size(default_cfg.buffer_size(), target_buffer_frames());
+
+    let try_open = |buf: cpal::BufferSize| -> Result<(cpal::Stream, rtrb::Producer<f32>), cpal::Error> {
+        let (prod, cons) = rtrb::RingBuffer::<f32>::new(8192);
+        let config = cpal::StreamConfig {
+            channels,
+            sample_rate,
+            buffer_size: buf,
+        };
+        let stream = match sample_format {
+            cpal::SampleFormat::F32 => build_mirror_typed::<f32>(&dev, config, channels, cons),
+            cpal::SampleFormat::I16 => build_mirror_typed::<i16>(&dev, config, channels, cons),
+            cpal::SampleFormat::I32 => build_mirror_typed::<i32>(&dev, config, channels, cons),
+            cpal::SampleFormat::I24 => build_mirror_typed::<cpal::I24>(&dev, config, channels, cons),
+            _ => build_mirror_typed::<f32>(&dev, config, channels, cons),
+        }?;
+        stream.play()?;
+        Ok((stream, prod))
+    };
+
+    let (stream, prod) = match try_open(wanted) {
+        Ok(ok) => ok,
+        Err(_) if wanted != cpal::BufferSize::Default => try_open(cpal::BufferSize::Default)
+            .map_err(|e| format!("can't open PC audio output {dev_name}: {e}"))?,
+        Err(e) => return Err(format!("can't open PC audio output {dev_name}: {e}")),
+    };
+
+    if let Ok(mut g) = mirror_tx.lock() {
+        *g = Some(prod);
+    }
+    eprintln!("audio: mirroring master to PC output {dev_name} ({channels} ch, {sample_rate} Hz)");
+    Ok(Some(Mirror {
+        _stream: stream,
+        name: dev_name,
+    }))
+}
+
+fn stop_mirror(mirror_tx: &MirrorTx, mirror: &mut Option<Mirror>) {
+    if let Ok(mut g) = mirror_tx.lock() {
+        *g = None;
+    }
+    if mirror.take().is_some() {
+        eprintln!("audio: stopped PC master mirror");
+    }
 }
 
 /// Like [`start_default`], but uses the first output device whose name
@@ -574,6 +728,7 @@ pub fn start_with(
         .name("audio-output".into())
         .spawn(move || {
             let host = cpal::default_host();
+            let mirror_tx: MirrorTx = Arc::new(Mutex::new(None));
             let first = (|| {
                 let device = resolve(&host, &target, &preferred)
                     .or_else(|| resolve(&host, &OutputTarget::Auto, &preferred))
@@ -584,7 +739,7 @@ pub fn start_with(
                     .sample_rate();
                 let (engine, handle) = new_engine(sample_rate);
                 let engine = Arc::new(Mutex::new(engine));
-                let live = open(&device, sample_rate, &engine, &stats2, &preferred)?;
+                let live = open(&device, sample_rate, &engine, &stats2, &preferred, &mirror_tx)?;
                 Ok((engine, handle, live, sample_rate))
             })();
             let (engine, handle, live, sample_rate) = match first {
@@ -606,6 +761,7 @@ pub fn start_with(
                 sample_rate,
                 engine: &engine,
                 stats: &stats2,
+                mirror_tx: &mirror_tx,
             };
             watch(&ctx, live, &msg_rx, set);
         })
@@ -635,11 +791,36 @@ struct Ctx<'a> {
     sample_rate: u32,
     engine: &'a Arc<Mutex<Engine>>,
     stats: &'a Arc<Stats>,
+    mirror_tx: &'a MirrorTx,
 }
 
 impl Ctx<'_> {
     fn open(&self, d: &cpal::Device) -> Result<Live, OutputError> {
-        open(d, self.sample_rate, self.engine, self.stats, self.preferred)
+        open(
+            d,
+            self.sample_rate,
+            self.engine,
+            self.stats,
+            self.preferred,
+            self.mirror_tx,
+        )
+    }
+
+    fn sync_mirror(&self, enabled: bool, live: &Live, mirror: &mut Option<Mirror>) -> Result<Option<String>, String> {
+        stop_mirror(self.mirror_tx, mirror);
+        if !enabled {
+            return Ok(None);
+        }
+        let opened = open_mirror(
+            self.host,
+            self.sample_rate,
+            &live.id,
+            &live.name,
+            self.mirror_tx,
+        )?;
+        let name = opened.as_ref().map(|m| m.name.clone());
+        *mirror = opened;
+        Ok(name)
     }
 
     fn find(&self, id: &Option<cpal::DeviceId>, name: &str) -> Option<cpal::Device> {
@@ -650,6 +831,12 @@ impl Ctx<'_> {
 }
 
 fn answer(reply: Option<Reply>, r: Result<String, String>) {
+    if let Some(tx) = reply {
+        let _ = tx.send(r);
+    }
+}
+
+fn answer_mirror(reply: Option<MirrorReply>, r: Result<Option<String>, String>) {
     if let Some(tx) = reply {
         let _ = tx.send(r);
     }
@@ -674,6 +861,8 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
             sample_rate: ctx.sample_rate,
         })
     };
+    let mut pc_master = false;
+    let mut mirror: Option<Mirror> = None;
     // Restarts in a row after a stall, with no callback since.
     let mut stalls: u32 = 0;
     loop {
@@ -682,7 +871,10 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
         let mut last = Instant::now();
         let stop = loop {
             match msgs.recv_timeout(TICK) {
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stop_mirror(ctx.mirror_tx, &mut mirror);
+                    return;
+                }
                 Ok(Msg::Use(target, reply)) => match resolve(ctx.host, &target, ctx.preferred) {
                     Some(d) if d.id().ok().is_some() && d.id().ok() == live.id => {
                         answer(reply, Ok(live.name.clone()))
@@ -690,6 +882,11 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
                     Some(d) => break Stop::Switch(d, reply),
                     None => answer(reply, Err("that device isn't connected".into())),
                 },
+                Ok(Msg::SetPcMaster(enabled, reply)) => {
+                    pc_master = enabled;
+                    let r = ctx.sync_mirror(pc_master, &live, &mut mirror);
+                    answer_mirror(reply, r);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let n = live.callbacks.load(Ordering::Relaxed);
@@ -709,6 +906,7 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
             }
         };
         let (id, name) = (live.id.clone(), live.name.clone());
+        stop_mirror(ctx.mirror_tx, &mut mirror);
         // Only one stream at a time: the old one goes before the new opens.
         drop(live);
 
@@ -718,6 +916,7 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
                     eprintln!("audio: now playing through {}", l.name);
                     answer(reply, Ok(l.name.clone()));
                     live = l;
+                    let _ = ctx.sync_mirror(pc_master, &live, &mut mirror);
                     connected(&live);
                     continue;
                 }
@@ -728,6 +927,7 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
                     // Back to where it was.
                     if let Some(Ok(l)) = ctx.find(&id, &name).map(|d| ctx.open(&d)) {
                         live = l;
+                        let _ = ctx.sync_mirror(pc_master, &live, &mut mirror);
                         continue;
                     }
                 }
@@ -742,6 +942,7 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
                 stalls = stalls.saturating_add(1);
                 if let Some(Ok(l)) = ctx.find(&id, &name).map(|d| ctx.open(&d)) {
                     live = l;
+                    let _ = ctx.sync_mirror(pc_master, &live, &mut mirror);
                     continue;
                 }
             }
@@ -750,6 +951,7 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
                 let found = id.as_ref().and_then(|id| ctx.host.device_by_id(id));
                 if let Some(Ok(l)) = found.map(|d| ctx.open(&d)) {
                     live = l;
+                    let _ = ctx.sync_mirror(pc_master, &live, &mut mirror);
                     continue;
                 }
             }
@@ -780,6 +982,10 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
                     instead = Some(target);
                     reply = r;
                 }
+                Ok(Msg::SetPcMaster(enabled, r)) => {
+                    pc_master = enabled;
+                    answer_mirror(r, Ok(None));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let device = match &instead {
@@ -806,6 +1012,7 @@ fn watch(ctx: &Ctx, mut live: Live, msgs: &mpsc::Receiver<Msg>, set: impl Fn(Out
                 });
             }
         };
+        let _ = ctx.sync_mirror(pc_master, &live, &mut mirror);
         connected(&live);
     }
 }

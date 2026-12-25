@@ -12,6 +12,7 @@ mod audio;
 mod controller;
 mod library;
 mod log;
+mod omarchy;
 mod paths;
 mod preload;
 mod stems;
@@ -954,6 +955,11 @@ pub fn run() {
                         "audio: opened {} ({} ch, {} Hz)",
                         out.device_name, out.channels, out.sample_rate
                     );
+                    if saved_audio.pc_master {
+                        if let Err(e) = out.set_pc_master(true) {
+                            eprintln!("audio: PC master mirror unavailable ({e})");
+                        }
+                    }
                     (Output::Device(out), handle)
                 }
                 Err(e) => {
@@ -976,6 +982,7 @@ pub fn run() {
             app.manage(Arc::new(preload::Preload::default()));
 
             controller::start(app.handle(), engine, shared.clone());
+            omarchy::start_watcher(app.handle().clone());
             log_audio_stats(app.handle().clone());
             app.state::<library::Library>()
                 .start(app.handle().clone(), shared);
@@ -998,6 +1005,7 @@ pub fn run() {
             use_default_output,
             audio::audio_outputs,
             audio::set_audio_output,
+            audio::set_pc_master,
             load_track,
             preload_track,
             load_sample,
@@ -1048,6 +1056,7 @@ pub fn run() {
             youtube::set_youtube_folder,
             youtube::youtube_search,
             youtube::youtube_download,
+            omarchy::omarchy_theme,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Interlude")

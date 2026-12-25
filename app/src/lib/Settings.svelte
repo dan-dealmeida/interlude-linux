@@ -330,7 +330,7 @@
     }
   }
   // Audio: which sound card the master plays through.
-  /** @type {{ devices: string[], choice: string | null } | null} */
+  /** @type {{ devices: string[], choice: string | null, pcMaster?: boolean } | null} */
   let outputs = $state(null);
   let outputError = $state('');
   let switching = $state(false);
@@ -356,6 +356,19 @@
     try {
       const playing = await backend.setAudioOutput(device);
       announce(`Playing through ${playing}`);
+    } catch (e) {
+      outputError = String(e);
+    }
+    switching = false;
+    refreshOutputs();
+  }
+  async function togglePcMaster(enabled) {
+    if (!backend.setPcMaster) return;
+    outputError = '';
+    switching = true;
+    try {
+      const mirrored = await backend.setPcMaster(enabled);
+      announce(enabled ? (mirrored ? `PC Master Out on (${mirrored})` : 'PC Master Out on') : 'PC Master Out off');
     } catch (e) {
       outputError = String(e);
     }
@@ -912,6 +925,17 @@
           {/if}
           {#if outputs && outputError}<p class="err" role="alert">{outputError}</p>{/if}
         </section>
+        {#if outputs}
+        <section class="display">
+          <h3>PC Master Out</h3>
+          <label class="opt">
+            <input type="checkbox" checked={outputs.pcMaster ?? true} disabled={switching}
+              onchange={(e) => togglePcMaster(e.currentTarget.checked)} />
+            <span>Also play master through PC output</span>
+          </label>
+          <p>Sends the master mix to your PC's default audio output while keeping headphones on your controller. Turn this off if you have speakers plugged directly into the controller.</p>
+        </section>
+        {/if}
         {#if !flag('settings-copy')}
         <section class="display">
           <h3>Headphones</h3>

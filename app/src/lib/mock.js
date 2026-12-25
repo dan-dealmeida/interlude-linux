@@ -591,7 +591,7 @@ export function createMockBackend() {
     useDefaultOutput: async () => {
       if (audio.state === 'lost') audio = { state: 'connected', device: audio.fallback, sampleRate: 48000 };
     },
-    audioOutputs: async () => ({ devices: ['DDJ-FLX4', 'MacBook Pro Speakers'], choice: outputChoice }),
+    audioOutputs: async () => ({ devices: ['DDJ-FLX4', 'MacBook Pro Speakers'], choice: outputChoice, pcMaster: true }),
     controllers: async () => ({
       connected: [{ port: 'DDJ-FLX4', mapping: 'Pioneer DDJ-FLX4', learned: false },
         ...(learned['Mock Pad MIDI 1']?.length ? [{ port: 'Mock Pad MIDI 1', mapping: 'Mock Pad MIDI 1', learned: true }] : [])],
@@ -631,6 +631,7 @@ export function createMockBackend() {
       audio = { state: 'connected', device: device ?? 'DDJ-FLX4', sampleRate: 48000 };
       return audio.device;
     },
+    setPcMaster: async (enabled) => (enabled ? 'MacBook Pro Speakers' : null),
     removeFolder: async (path) => {
       folders = folders.filter((f) => f !== path);
       return [...folders];

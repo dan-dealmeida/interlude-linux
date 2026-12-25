@@ -17,12 +17,30 @@ use crate::{AppState, Output};
 /// Sound cards `Automatic` looks for, in the order given.
 pub const PREFERRED: &[&str] = &["DDJ-FLX4", "DDJ-FLX2"];
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+fn default_pc_master() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
     /// The device picked by name, or `None` for automatic.
     #[serde(default)]
     pub device: Option<String>,
+    /// Mirror the master mix to the PC's default audio output while playing
+    /// through a controller (for headphone cueing without speakers plugged
+    /// into the controller).
+    #[serde(default = "default_pc_master")]
+    pub pc_master: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            device: None,
+            pc_master: default_pc_master(),
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -61,13 +79,17 @@ pub struct AudioOutputs {
     devices: Vec<String>,
     /// The saved choice: a device name, or null for automatic.
     choice: Option<String>,
+    /// Whether the master mix is also mirrored to the PC's default output.
+    pc_master: bool,
 }
 
 #[tauri::command]
 pub fn audio_outputs(state: State<'_, AppState>) -> AudioOutputs {
+    let saved = state.audio.lock().expect("audio settings").clone();
     AudioOutputs {
         devices: dj_engine::output::output_devices(),
-        choice: state.audio.lock().expect("audio settings").device.clone(),
+        choice: saved.device,
+        pc_master: saved.pc_master,
     }
 }
 
@@ -81,9 +103,26 @@ pub async fn set_audio_output(
     let Output::Device(out) = &state.output else {
         return Err("there's no sound card to play through".into());
     };
-    let saved = Saved { device };
+    let pc_master = state.audio.lock().map_err(|_| "lock poisoned")?.pc_master;
+    let saved = Saved { device, pc_master };
     let playing = out.switch(target(&saved))?;
     save(&saved);
     *state.audio.lock().map_err(|_| "lock poisoned")? = saved;
     Ok(playing)
+}
+
+/// Turns PC Master Out mirroring on or off and remembers it.
+#[tauri::command]
+pub async fn set_pc_master(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<Option<String>, String> {
+    let Output::Device(out) = &state.output else {
+        return Err("there's no sound card to play through".into());
+    };
+    let mirrored = out.set_pc_master(enabled)?;
+    let mut guard = state.audio.lock().map_err(|_| "lock poisoned")?;
+    guard.pc_master = enabled;
+    save(&guard);
+    Ok(mirrored)
 }
