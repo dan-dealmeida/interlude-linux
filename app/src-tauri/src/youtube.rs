@@ -51,8 +51,9 @@ fn default_folder(lib: &Library) -> Option<String> {
 }
 
 fn tool_available(bin: &str) -> bool {
+    let flag = if bin == "ffmpeg" { "-version" } else { "--version" };
     Command::new(bin)
-        .arg("--version")
+        .arg(flag)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
