@@ -705,5 +705,27 @@ export function createMockBackend() {
     pickSeratoFolder: async () => '/Volumes/USB/_Serato_',
     // #7 (UI audit flag): a show (or a check) can hand the picker a folder, e.g. an empty one.
     pickFolder: async () => globalThis.__mockPickFolder ?? null,
+    pickYoutubeFolder: async () => globalThis.__mockPickFolder ?? '/Users/you/Music/YouTube',
+    youtubeConfig: async () => ({
+      folder: null,
+      defaultFolder: '/Users/you/Music/Interlude',
+      ytDlp: true,
+      ffmpeg: true,
+    }),
+    setYoutubeFolder: async (path) => path,
+    youtubeSearch: async (q) => {
+      await new Promise((r) => setTimeout(r, 300));
+      if (!q.trim()) return [];
+      return [
+        { id: 'mock1', title: `${q} (Extended Mix)`, channel: 'Club Cuts', duration: 312, url: 'https://www.youtube.com/watch?v=mock1', thumbnail: null },
+        { id: 'mock2', title: `${q} (Original Mix)`, channel: 'Deep Sessions', duration: 248, url: 'https://www.youtube.com/watch?v=mock2', thumbnail: null },
+      ];
+    },
+    youtubeDownload: async (id, _url, title, folder) => {
+      await new Promise((r) => setTimeout(r, 500));
+      const dest = folder || '/Users/you/Music/Interlude';
+      return { path: `${dest}/${title}.mp3`, folder: dest, title };
+    },
+    onYoutubeProgress: async () => () => {},
   };
 }

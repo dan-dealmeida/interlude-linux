@@ -565,6 +565,7 @@
     add('Audio', 'Output', 'sound card speakers headphones device automatic');
     add('Display', 'Interface size', 'zoom scale text bigger smaller');
     add('Library', 'Auto gain', 'loudness volume trim');
+    add('Library', 'YouTube downloads', 'youtube mp3 folder download');
     add('Library', 'Import from another app', 'rekordbox serato cue points playlists beatgrids');
     add('Stems', 'Separation model', 'download htdemucs vocals drums bass melody');
     add('Stems', 'How stems work', 'fast efficient off memory automatic vocals mute solo alone split separate');
@@ -609,6 +610,27 @@
   }
 
   const gb = (b) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
+
+  /** @type {import('./backend.js').YoutubeConfig | null} */
+  let ytCfg = $state(null);
+  let ytError = $state('');
+  $effect(() => {
+    if (page === 'library' && !ytCfg) {
+      backend.youtubeConfig?.().then((c) => (ytCfg = c)).catch((e) => (ytError = String(e)));
+    }
+  });
+  async function pickYoutubeFolder() {
+    ytError = '';
+    try {
+      const picked = await backend.pickYoutubeFolder?.();
+      if (!picked) return;
+      const saved = await backend.setYoutubeFolder?.(picked);
+      if (ytCfg) ytCfg = { ...ytCfg, folder: saved };
+      announce(`YouTube download folder set to ${saved}`);
+    } catch (e) {
+      ytError = String(e);
+    }
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -988,6 +1010,15 @@
             <span>Auto gain</span>
           </label>
           <p>{flag('settings-copy') ? 'Tracks load at the same loudness, so trim can stay near the middle.' : 'Tracks load at the same loudness, so you can leave trim near the middle. Trim still works on top. Applies to the next track you load.'}</p>
+        </section>
+        <section class="display">
+          <h3>YouTube downloads</h3>
+          <p>MP3s downloaded from YouTube are saved here and added to your library automatically.</p>
+          <div class="size">
+            <span class="dim">{(ytCfg?.folder || ytCfg?.defaultFolder || 'Not set').replace(/^\/home\/[^/]+/, '~').replace(/^\/Users\/[^/]+/, '~')}</span>
+            <button class="btn sm" onclick={pickYoutubeFolder}>Choose folder…</button>
+          </div>
+          {#if ytError}<p class="err" role="alert">{ytError}</p>{/if}
         </section>
         <section class="display">
           <h3>Import from another app</h3>

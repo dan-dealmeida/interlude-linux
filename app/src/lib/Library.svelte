@@ -26,9 +26,9 @@
   import { sideShut } from '../flags/110-dir-room-tint/sidebar.svelte.js';
   import { onAir, passes, filtering, describe, FIT_TEMPO } from './libraryfilter.js';
 
-  /** `onimport` opens the import window; `onloaded` is called with the number of tracks each time the whole library loads.
-   * @type {{ onload: (deck: number, track: import('./backend.js').LibraryTrack, opts?: { force?: boolean }) => void, onsettings?: () => void, onmessage?: (text: string) => void, onimport?: () => void, onloaded?: (tracks: number) => void }} */
-  let { onload, onsettings, onmessage = showToast, onimport, onloaded } = $props();
+  /** `onimport` opens the import window; `onyoutube` opens YouTube search & download; `onloaded` is called with the number of tracks each time the whole library loads.
+   * @type {{ onload: (deck: number, track: import('./backend.js').LibraryTrack, opts?: { force?: boolean }) => void, onsettings?: () => void, onmessage?: (text: string) => void, onimport?: () => void, onyoutube?: () => void, onloaded?: (tracks: number) => void }} */
+  let { onload, onsettings, onmessage = showToast, onimport, onyoutube, onloaded } = $props();
 
   const ROW = 28;
 
@@ -905,6 +905,12 @@
           class="pending" style:--flag-visual-analysis-done={analysisDone} use:tip={() => 'Finding each track’s length, BPM and key in the background'}> · analyzing, {pending.toLocaleString()} to go</span>{/if}</span>
       {/if}
       {#if flag('shell-status') && setting('shell-status', 'place') !== 'titlebar'}<Activity /><Status />{/if}<!-- #112 (UI audit flag): shell-status -->
+      {#if onyoutube}
+        <button class="btn sm samp" onclick={onyoutube}
+          use:tip={() => 'Search YouTube and save as MP3 to your folder'}>
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.5v6.5M3.5 5.5 6 8l2.5-2.5M2 10.5h8" /></svg>YouTube
+        </button>
+      {/if}
       <button class="btn sm samp" class:on={sampler.open} aria-pressed={sampler.open}
         onclick={() => setSamplerOpen(!sampler.open)}
         use:tip={() => tipText(sampler.open ? 'Hide sampler' : 'Show sampler', keyLabel('view.sampler'),

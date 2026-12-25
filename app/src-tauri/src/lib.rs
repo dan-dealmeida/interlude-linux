@@ -15,6 +15,7 @@ mod log;
 mod paths;
 mod preload;
 mod stems;
+mod youtube;
 
 use std::sync::{Arc, Mutex};
 
@@ -1037,6 +1038,10 @@ pub fn run() {
             stems::cancel_stems_model,
             stems::remove_stems_model,
             stems::stems_waveform,
+            youtube::youtube_config,
+            youtube::set_youtube_folder,
+            youtube::youtube_search,
+            youtube::youtube_download,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Interlude")

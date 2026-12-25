@@ -40,6 +40,10 @@ export const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in
  * @typedef {{ tracks: number, cues: number, grids: number, playlists: number, kept: number }} ImportSummary
  * @typedef {{ group: string, key: string, kind: 'button' | 'knob' | 'knob14' | 'encoder' | 'encoder64' | 'pitchbend',
  *             status: number, number: number, description: string }} Binding
+ * @typedef {{ folder: string | null, defaultFolder: string | null, ytDlp: boolean, ffmpeg: boolean }} YoutubeConfig
+ * @typedef {{ id: string, title: string, channel: string, duration: number | null, url: string, thumbnail: string | null }} YoutubeResult
+ * @typedef {{ id: string, stage: 'downloading' | 'converting' | 'done' | 'error', percent: number | null }} YoutubeProgress
+ * @typedef {{ path: string, folder: string, title: string }} YoutubeDownloadResult
  */
 
 async function createTauriBackend() {
@@ -205,6 +209,21 @@ async function createTauriBackend() {
         title: 'Choose a sound for the sampler',
         filters: [{ name: 'Audio', extensions: ['wav', 'aiff', 'aif', 'mp3', 'flac', 'ogg', 'm4a', 'aac'] }],
       });
+      return typeof picked === 'string' ? picked : null;
+    },
+    /** @returns {Promise<YoutubeConfig>} */
+    youtubeConfig: () => invoke('youtube_config'),
+    /** @returns {Promise<string>} */
+    setYoutubeFolder: (path) => invoke('set_youtube_folder', { path }),
+    /** @returns {Promise<YoutubeResult[]>} */
+    youtubeSearch: (query) => invoke('youtube_search', { query }),
+    /** @returns {Promise<YoutubeDownloadResult>} */
+    youtubeDownload: (id, url, title, folder = null) => invoke('youtube_download', { id, url, title, folder }),
+    /** @param {(e: YoutubeProgress) => void} fn @returns {Promise<() => void>} */
+    onYoutubeProgress: (fn) => listen('youtube-progress', (e) => fn(e.payload)),
+    /** @returns {Promise<string | null>} */
+    pickYoutubeFolder: async () => {
+      const picked = await open({ directory: true, multiple: false, title: 'Choose YouTube download folder' });
       return typeof picked === 'string' ? picked : null;
     },
   };

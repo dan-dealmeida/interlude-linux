@@ -9,6 +9,7 @@
   import ContextMenu from './lib/ContextMenu.svelte';
   import Settings from './lib/Settings.svelte';
   import Import from './lib/Import.svelte';
+  import YouTube from './lib/YouTube.svelte';
   import Report from './lib/Report.svelte';
   import ControllerSetup from './lib/ControllerSetup.svelte';
   import { sampler, setSamplerOpen, restoreSampler, loadSample } from './lib/sampler.svelte.js';
@@ -160,6 +161,12 @@
     if (tracks === 0 && once('importOffer')) openImport();
     else if (!importing) setupDone();
   }
+  // YouTube search & MP3 download modal.
+  let youtube = $state(false);
+  const openYoutube = () => {
+    hideToast();
+    youtube = true;
+  };
   // Report a problem: a small window over the app.
   let reporting = $state(false);
   const openReport = () => {
@@ -895,7 +902,7 @@
     {/if}
     <div class="libwrap">
       <Library bind:this={library} onload={load} onsettings={() => openSettings()} onmessage={say}
-        onimport={openImport} onloaded={libraryLoaded} />
+        onimport={openImport} onyoutube={openYoutube} onloaded={libraryLoaded} />
     </div>
   </div>
 
@@ -960,6 +967,7 @@
 {#if settings}<Settings bind:page={settings} onclose={() => (settings = null)} onimport={() => { settings = null; openImport(); }}
   onreport={openReport} onupdates={checkUpdatesNow} onsetup={openControllerSetup} />{/if}
 {#if importing}<Import onclose={closeImport} ondone={() => library.reload()} />{/if}
+{#if youtube}<YouTube onclose={() => (youtube = false)} ondownloaded={(res) => { library.reload(); say(`Added ${titled(res.title)}`); }} onreveal={(p) => library.reveal(p)} />{/if}
 {#if reporting}<Report onclose={() => (reporting = false)} context={reportContext} />{/if}
 {#if settingUp}<ControllerSetup onclose={() => (settingUp = false)} />{/if}
 

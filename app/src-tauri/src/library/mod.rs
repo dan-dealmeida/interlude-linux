@@ -522,6 +522,24 @@ impl Library {
             .map(|p| p.display().to_string())
             .collect())
     }
+
+    /// Returns the first configured music folder, if any.
+    pub fn first_folder(&self) -> Option<String> {
+        self.folders().ok()?.into_iter().next()
+    }
+
+    /// Ensures `path` is registered as a library folder so tracks saved into
+    /// it appear on the next refresh.
+    pub fn ensure_folder(&self, path: &Path) -> Result<(), String> {
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", path.display()));
+        }
+        self.db
+            .lock()
+            .unwrap()
+            .add_folder(path)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Brings over the folder list from `library.json`, which held it before

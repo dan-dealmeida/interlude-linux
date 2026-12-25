@@ -18,7 +18,7 @@ pub fn recordings_dir() -> Option<PathBuf> {
     music_dir().map(|d| d.join(format!("{NAME} recordings")))
 }
 
-fn music_dir() -> Option<PathBuf> {
+pub fn music_dir() -> Option<PathBuf> {
     dirs::audio_dir().or_else(|| dirs::home_dir().map(|h| h.join("Music")))
 }
 
