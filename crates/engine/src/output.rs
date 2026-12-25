@@ -305,15 +305,24 @@ fn open(
     sample_rate: u32,
     engine: &Arc<Mutex<Engine>>,
     stats: &Arc<Stats>,
+    preferred: &[String],
 ) -> Result<Live, OutputError> {
     let default = device
         .default_output_config()
         .map_err(|e| OutputError::Device(e.to_string()))?;
-    let channels = default.channels();
+    let default_channels = default.channels();
+    let name_lower = label(device).to_lowercase();
+    let want_4ch = default_channels < 4
+        && preferred.iter().any(|p| name_lower.contains(p))
+        && device
+            .supported_output_configs()
+            .map(|mut cfgs| cfgs.any(|c| c.channels() >= 4))
+            .unwrap_or(false);
+    let channels = if want_4ch { 4 } else { default_channels };
     let wanted = buffer_size(default.buffer_size(), target_buffer_frames());
     // Some drivers refuse a fixed size they claimed to support; the device
     // default always works.
-    match open_with(device, channels, sample_rate, wanted, engine, stats) {
+    let res = match open_with(device, channels, sample_rate, wanted, engine, stats) {
         Err(e) if wanted != cpal::BufferSize::Default => {
             eprintln!("audio: {wanted:?} refused ({e}); using the device default");
             open_with(
@@ -326,6 +335,18 @@ fn open(
             )
         }
         r => r,
+    };
+    if res.is_err() && channels != default_channels {
+        open_with(
+            device,
+            default_channels,
+            sample_rate,
+            cpal::BufferSize::Default,
+            engine,
+            stats,
+        )
+    } else {
+        res
     }
 }
 
@@ -466,7 +487,7 @@ pub fn start_with(
                     .sample_rate();
                 let (engine, handle) = new_engine(sample_rate);
                 let engine = Arc::new(Mutex::new(engine));
-                let live = open(&device, sample_rate, &engine, &stats2)?;
+                let live = open(&device, sample_rate, &engine, &stats2, &preferred)?;
                 Ok((engine, handle, live, sample_rate))
             })();
             let (engine, handle, live, sample_rate) = match first {
@@ -521,7 +542,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn open(&self, d: &cpal::Device) -> Result<Live, OutputError> {
-        open(d, self.sample_rate, self.engine, self.stats)
+        open(d, self.sample_rate, self.engine, self.stats, self.preferred)
     }
 
     fn find(&self, id: &Option<cpal::DeviceId>, name: &str) -> Option<cpal::Device> {

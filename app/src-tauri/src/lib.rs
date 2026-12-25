@@ -949,7 +949,13 @@ pub fn run() {
                 audio::target(&saved_audio),
                 audio::PREFERRED,
             ) {
-                Ok((out, handle)) => (Output::Device(out), handle),
+                Ok((out, handle)) => {
+                    eprintln!(
+                        "audio: opened {} ({} ch, {} Hz)",
+                        out.device_name, out.channels, out.sample_rate
+                    );
+                    (Output::Device(out), handle)
+                }
                 Err(e) => {
                     eprintln!("no audio output ({e}); running silently");
                     let (out, handle) = dj_engine::start_null(48_000);

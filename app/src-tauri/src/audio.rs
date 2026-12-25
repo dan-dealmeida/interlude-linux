@@ -15,7 +15,7 @@ use tauri::State;
 use crate::{AppState, Output};
 
 /// Sound cards `Automatic` looks for, in the order given.
-pub const PREFERRED: &[&str] = &["DDJ-FLX4"];
+pub const PREFERRED: &[&str] = &["DDJ-FLX4", "DDJ-FLX2"];
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
