@@ -111,6 +111,27 @@ fn resolve(host: &cpal::Host, target: &OutputTarget, preferred: &[String]) -> Op
         .map(|all| all.collect())
         .unwrap_or_default();
     let names: Vec<String> = devices.iter().map(label).collect();
+    let matches_target = |name: &str| match target {
+        OutputTarget::Default => false,
+        OutputTarget::Named(n) => name == n,
+        OutputTarget::Auto => {
+            let low = name.to_lowercase();
+            preferred.iter().any(|p| low.contains(p))
+        }
+    };
+    // On Linux ALSA a multi-channel interface appears both as `sysdefault`
+    // (`dmix`, high latency, stereo default) and as a direct 4-channel PCM
+    // (`front` / `surround40`, low latency). Prefer a matching device whose
+    // native default config already has 4+ channels.
+    if let Some(i) = devices.iter().enumerate().find_map(|(i, d)| {
+        if !matches_target(&names[i]) {
+            return None;
+        }
+        let cfg = d.default_output_config().ok()?;
+        (cfg.channels() >= 4).then_some(i)
+    }) {
+        return devices.into_iter().nth(i);
+    }
     match (pick(&names, target, preferred), target) {
         (Some(i), _) => devices.into_iter().nth(i),
         (None, OutputTarget::Named(_)) => None,
@@ -310,6 +331,7 @@ fn open(
     let default = device
         .default_output_config()
         .map_err(|e| OutputError::Device(e.to_string()))?;
+    let sample_format = default.sample_format();
     let default_channels = default.channels();
     let name_lower = label(device).to_lowercase();
     let want_4ch = default_channels < 4
@@ -322,13 +344,22 @@ fn open(
     let wanted = buffer_size(default.buffer_size(), target_buffer_frames());
     // Some drivers refuse a fixed size they claimed to support; the device
     // default always works.
-    let res = match open_with(device, channels, sample_rate, wanted, engine, stats) {
+    let res = match open_with(
+        device,
+        channels,
+        sample_rate,
+        sample_format,
+        wanted,
+        engine,
+        stats,
+    ) {
         Err(e) if wanted != cpal::BufferSize::Default => {
             eprintln!("audio: {wanted:?} refused ({e}); using the device default");
             open_with(
                 device,
                 channels,
                 sample_rate,
+                sample_format,
                 cpal::BufferSize::Default,
                 engine,
                 stats,
@@ -341,6 +372,7 @@ fn open(
             device,
             default_channels,
             sample_rate,
+            sample_format,
             cpal::BufferSize::Default,
             engine,
             stats,
@@ -350,10 +382,89 @@ fn open(
     }
 }
 
+fn build_typed<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: u16,
+    sample_rate: u32,
+    engine: Arc<Mutex<Engine>>,
+    stats: Arc<Stats>,
+    callbacks: Arc<AtomicU64>,
+    event: Arc<AtomicU8>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let mut master = vec![0f32; MAX_BLOCK_FRAMES * 2];
+    let mut cue = vec![0f32; MAX_BLOCK_FRAMES * 2];
+    let ch = channels as usize;
+    let overloads = stats.clone();
+    let mut last_callback: Option<cpal::StreamInstant> = None;
+
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let started = Instant::now();
+            callbacks.fetch_add(1, Ordering::Relaxed);
+            let frames = (data.len() / ch.max(1)) as u32;
+            let ts = info.timestamp();
+            if let Some(prev) = last_callback {
+                let gap = ts.callback.duration_since(prev).as_secs_f64();
+                if gap * sample_rate as f64 > frames as f64 * 1.5 {
+                    stats.late.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            last_callback = Some(ts.callback);
+            stats.buffer_frames.store(frames, Ordering::Relaxed);
+            let latency = ts.playback.duration_since(ts.callback).as_micros();
+            stats
+                .latency_us
+                .store(latency.min(u32::MAX as u128) as u32, Ordering::Relaxed);
+            // Only one stream exists at a time and the watching thread
+            // only takes the lock while no stream is running, so this
+            // never waits; it is a single atomic swap.
+            let Ok(mut engine) = engine.try_lock() else {
+                data.fill(T::EQUILIBRIUM);
+                return;
+            };
+            for out in data.chunks_mut(MAX_BLOCK_FRAMES * ch) {
+                let frames = out.len() / ch;
+                let (m, c) = (&mut master[..frames * 2], &mut cue[..frames * 2]);
+                engine.process(m, c);
+                engine.meter_master(m);
+                for (i, f) in out.chunks_exact_mut(ch).enumerate() {
+                    f.fill(T::EQUILIBRIUM);
+                    f[0] = T::from_sample(m[i * 2].clamp(-1.0, 1.0));
+                    if ch > 1 {
+                        f[1] = T::from_sample(m[i * 2 + 1].clamp(-1.0, 1.0));
+                    }
+                    if ch >= 4 {
+                        f[2] = T::from_sample(c[i * 2].clamp(-1.0, 1.0));
+                        f[3] = T::from_sample(c[i * 2 + 1].clamp(-1.0, 1.0));
+                    }
+                }
+            }
+            let us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            stats.max_render_us.fetch_max(us, Ordering::Relaxed);
+        },
+        move |err| match err.kind() {
+            cpal::ErrorKind::DeviceNotAvailable => event.store(GONE, Ordering::Relaxed),
+            cpal::ErrorKind::StreamInvalidated => event.store(REBUILD, Ordering::Relaxed),
+            cpal::ErrorKind::Xrun => {
+                overloads.overloads.fetch_add(1, Ordering::Relaxed);
+                eprintln!("audio stream error: {err}");
+            }
+            _ => eprintln!("audio stream error: {err}"),
+        },
+        None,
+    )
+}
+
 fn open_with(
     device: &cpal::Device,
     channels: u16,
     sample_rate: u32,
+    sample_format: cpal::SampleFormat,
     buffer_size: cpal::BufferSize,
     engine: &Arc<Mutex<Engine>>,
     stats: &Arc<Stats>,
@@ -367,74 +478,60 @@ fn open_with(
 
     let callbacks = Arc::new(AtomicU64::new(0));
     let event = Arc::new(AtomicU8::new(OK));
-    let mut master = vec![0f32; MAX_BLOCK_FRAMES * 2];
-    let mut cue = vec![0f32; MAX_BLOCK_FRAMES * 2];
-    let ch = channels as usize;
-    let engine = engine.clone();
-    let (count, ev) = (callbacks.clone(), event.clone());
-    let overloads = stats.clone();
-    let stats = stats.clone();
-    let mut last_callback: Option<cpal::StreamInstant> = None;
 
-    let stream = device
-        .build_output_stream(
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => build_typed::<f32>(
+            device,
             config,
-            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                let started = Instant::now();
-                count.fetch_add(1, Ordering::Relaxed);
-                let frames = (data.len() / ch.max(1)) as u32;
-                let ts = info.timestamp();
-                if let Some(prev) = last_callback {
-                    let gap = ts.callback.duration_since(prev).as_secs_f64();
-                    if gap * sample_rate as f64 > frames as f64 * 1.5 {
-                        stats.late.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                last_callback = Some(ts.callback);
-                stats.buffer_frames.store(frames, Ordering::Relaxed);
-                let latency = ts.playback.duration_since(ts.callback).as_micros();
-                stats
-                    .latency_us
-                    .store(latency.min(u32::MAX as u128) as u32, Ordering::Relaxed);
-                // Only one stream exists at a time and the watching thread
-                // only takes the lock while no stream is running, so this
-                // never waits; it is a single atomic swap.
-                let Ok(mut engine) = engine.try_lock() else {
-                    data.fill(0.0);
-                    return;
-                };
-                for out in data.chunks_mut(MAX_BLOCK_FRAMES * ch) {
-                    let frames = out.len() / ch;
-                    let (m, c) = (&mut master[..frames * 2], &mut cue[..frames * 2]);
-                    engine.process(m, c);
-                    engine.meter_master(m);
-                    for (i, f) in out.chunks_exact_mut(ch).enumerate() {
-                        f.fill(0.0);
-                        f[0] = m[i * 2];
-                        if ch > 1 {
-                            f[1] = m[i * 2 + 1];
-                        }
-                        if ch >= 4 {
-                            f[2] = c[i * 2];
-                            f[3] = c[i * 2 + 1];
-                        }
-                    }
-                }
-                let us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
-                stats.max_render_us.fetch_max(us, Ordering::Relaxed);
-            },
-            move |err| match err.kind() {
-                cpal::ErrorKind::DeviceNotAvailable => ev.store(GONE, Ordering::Relaxed),
-                cpal::ErrorKind::StreamInvalidated => ev.store(REBUILD, Ordering::Relaxed),
-                cpal::ErrorKind::Xrun => {
-                    overloads.overloads.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("audio stream error: {err}");
-                }
-                _ => eprintln!("audio stream error: {err}"),
-            },
-            None,
-        )
-        .map_err(|e| OutputError::Device(e.to_string()))?;
+            channels,
+            sample_rate,
+            engine.clone(),
+            stats.clone(),
+            callbacks.clone(),
+            event.clone(),
+        ),
+        cpal::SampleFormat::I16 => build_typed::<i16>(
+            device,
+            config,
+            channels,
+            sample_rate,
+            engine.clone(),
+            stats.clone(),
+            callbacks.clone(),
+            event.clone(),
+        ),
+        cpal::SampleFormat::I32 => build_typed::<i32>(
+            device,
+            config,
+            channels,
+            sample_rate,
+            engine.clone(),
+            stats.clone(),
+            callbacks.clone(),
+            event.clone(),
+        ),
+        cpal::SampleFormat::I24 => build_typed::<cpal::I24>(
+            device,
+            config,
+            channels,
+            sample_rate,
+            engine.clone(),
+            stats.clone(),
+            callbacks.clone(),
+            event.clone(),
+        ),
+        _ => build_typed::<f32>(
+            device,
+            config,
+            channels,
+            sample_rate,
+            engine.clone(),
+            stats.clone(),
+            callbacks.clone(),
+            event.clone(),
+        ),
+    }
+    .map_err(|e| OutputError::Device(e.to_string()))?;
     stream
         .play()
         .map_err(|e| OutputError::Device(e.to_string()))?;
