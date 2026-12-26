@@ -49,16 +49,35 @@
   }
 
   // Controls follow the engine, so a hardware controller moves them too.
-  // Right after a change here the engine's report lags a frame or two,
-  // so following pauses briefly to keep the control from jumping back.
-  let lastTouch = 0;
+  // Track each control's last UI touch separately so moving one control never
+  // blocks another, and schedule a short follow-up sync so skipped engine
+  // updates always converge to the engine's true value.
+  const TOUCH_HOLD_MS = 150;
+  /** @type {Map<string, number>} */
+  const touched = new Map();
+  let syncTick = $state(0);
+  let syncTimer;
+  function cmdKey(cmd) {
+    switch (cmd.type) {
+      case 'setGain': return `gain:${cmd.deck}`;
+      case 'setEq': return `eq:${cmd.deck}:${cmd.band}`;
+      case 'setFilter': return `filter:${cmd.deck}`;
+      case 'setFader': return `fader:${cmd.deck}`;
+      case 'setPfl': return `pfl:${cmd.deck}`;
+      case 'setCrossfader': return 'crossfader';
+      case 'setCueMix': return 'cueMix';
+      case 'setMasterGain': return 'master';
+      default: return cmd.type;
+    }
+  }
   function control(cmd) {
-    lastTouch = performance.now();
+    touched.set(cmdKey(cmd), performance.now());
     send(cmd);
   }
   // The engine's state is patched in place, so read each value here, where
   // the effect tracks it, and only decide what to do with it untracked.
   $effect(() => {
+    void syncTick;
     const decks = engine.decks.map((d) => ({
       gain: d.gainDb,
       eq: d.eqDb && [...d.eqDb],
@@ -69,17 +88,42 @@
     const m = engine.mixer;
     const mixer = m && { crossfader: m.crossfader, cueMix: m.cueMix, master: m.masterDb };
     untrack(() => {
-      if (performance.now() - lastTouch < 500) return;
+      const now = performance.now();
+      let retryIn = 0;
+      const ready = (key) => {
+        const at = touched.get(key);
+        if (at === undefined) return true;
+        const left = TOUCH_HOLD_MS - (now - at);
+        if (left > 0) {
+          retryIn = retryIn ? Math.min(retryIn, left) : left;
+          return false;
+        }
+        touched.delete(key);
+        return true;
+      };
       decks.forEach((d, i) => {
         const ch = channels[i];
-        if (d.gain !== undefined) ch.gain = d.gain;
-        if (d.eq) ch.eq = d.eq;
-        if (d.filter !== undefined) ch.filter = d.filter;
-        if (d.fader !== undefined) ch.fader = d.fader;
-        if (d.pfl !== undefined) ch.pfl = d.pfl;
+        if (d.gain !== undefined && ready(`gain:${i}`)) ch.gain = d.gain;
+        if (d.eq) {
+          for (let b = 0; b < d.eq.length; b++) {
+            if (ready(`eq:${i}:${b}`)) ch.eq[b] = d.eq[b];
+          }
+        }
+        if (d.filter !== undefined && ready(`filter:${i}`)) ch.filter = d.filter;
+        if (d.fader !== undefined && ready(`fader:${i}`)) ch.fader = d.fader;
+        if (d.pfl !== undefined && ready(`pfl:${i}`)) ch.pfl = d.pfl;
       });
-      if (mixer) ({ crossfader, cueMix, master } = mixer);
+      if (mixer) {
+        if (ready('crossfader')) crossfader = mixer.crossfader;
+        if (ready('cueMix')) cueMix = mixer.cueMix;
+        if (ready('master')) master = mixer.master;
+      }
+      clearTimeout(syncTimer);
+      if (retryIn > 0) {
+        syncTimer = setTimeout(() => { syncTick += 1; }, Math.ceil(retryIn) + 5);
+      }
     });
+    return () => clearTimeout(syncTimer);
   });
 
   export function setCrossfader(v) {

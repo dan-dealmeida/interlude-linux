@@ -12,7 +12,6 @@ mod audio;
 mod controller;
 mod library;
 mod log;
-mod omarchy;
 mod paths;
 mod preload;
 mod stems;
@@ -982,7 +981,6 @@ pub fn run() {
             app.manage(Arc::new(preload::Preload::default()));
 
             controller::start(app.handle(), engine, shared.clone());
-            omarchy::start_watcher(app.handle().clone());
             log_audio_stats(app.handle().clone());
             app.state::<library::Library>()
                 .start(app.handle().clone(), shared);
@@ -1056,7 +1054,6 @@ pub fn run() {
             youtube::set_youtube_folder,
             youtube::youtube_search,
             youtube::youtube_download,
-            omarchy::omarchy_theme,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Interlude")

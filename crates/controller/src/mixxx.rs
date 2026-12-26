@@ -632,34 +632,47 @@ impl MixxxMidi {
         let mut note_off = kind == 0x80;
 
         let fourteen = opts & (MSB | LSB) != 0;
-        if !fourteen {
-            // A 14-bit half with no partner: Mixxx drops it.
-            self.halves.clear();
-        }
         let v = if fourteen {
             let is_msb = opts & MSB != 0;
-            match self.halves.iter().position(|h| h.0 == c) {
+            let joined = match self.halves.iter().position(|h| h.0 == c) {
                 Some(i) => {
-                    let (_, other_msb, other) = self.halves.remove(i);
+                    let (_, other_msb, other) = self.halves[i];
                     if other_msb == is_msb {
-                        return vec![];
-                    }
-                    let (msb, lsb) = if is_msb {
-                        (value, other)
+                        // Two halves of the same kind in a row (e.g. controller
+                        // omitted an unchanged LSB or a packet was dropped).
+                        // Keep the latest value and, for repeated MSBs, emit a
+                        // monotonic estimate so the fader never gets stuck.
+                        self.halves[i] = (c, is_msb, value);
+                        if !is_msb {
+                            return vec![];
+                        }
+                        let est_lsb: u8 = if value == 0 {
+                            0
+                        } else if value == 127 || value < other {
+                            127
+                        } else {
+                            0
+                        };
+                        (u16::from(value) << 7) | u16::from(est_lsb)
                     } else {
-                        (other, value)
-                    };
-                    let joined = (u16::from(msb) << 7) | u16::from(lsb);
-                    (f64::from(joined) / 128.0).min(127.0)
+                        self.halves.remove(i);
+                        let (msb, lsb) = if is_msb {
+                            (value, other)
+                        } else {
+                            (other, value)
+                        };
+                        (u16::from(msb) << 7) | u16::from(lsb)
+                    }
                 }
                 None => {
                     self.halves.push((c, is_msb, value));
                     return vec![];
                 }
-            }
+            };
+            f64::from(joined) * 127.0 / 16383.0
         } else if kind == 0xE0 {
             let joined = (u16::from(value) << 7) | u16::from(number);
-            (f64::from(joined) / 128.0).min(127.0)
+            f64::from(joined) * 127.0 / 16383.0
         } else {
             let prev = self.controls.get_midi(c, state);
             compute_value(opts, prev, f64::from(value))
@@ -1001,6 +1014,21 @@ mod tests {
         );
         // LSB first works too.
         assert!(m.handle(&[0xB0, 0x33, 0x00], &s).is_empty());
+        let out = cmds(m.handle(&[0xB0, 0x13, 0x00], &s));
+        assert!(
+            matches!(out[..], [Command::SetFader { value, .. }] if value == 0.0),
+            "{out:?}"
+        );
+        // Unrelated message between MSB and LSB does not break the pair.
+        assert!(m.handle(&[0xB0, 0x13, 0x7F], &s).is_empty());
+        let _ = m.handle(&[0x90, 0x54, 0x7F], &s);
+        let out = cmds(m.handle(&[0xB0, 0x33, 0x7F], &s));
+        assert!(
+            matches!(out[..], [Command::SetFader { value, .. }] if (value - 1.0).abs() < 1e-6),
+            "{out:?}"
+        );
+        // Repeated MSBs without an LSB still update instead of sticking.
+        assert!(m.handle(&[0xB0, 0x13, 0x40], &s).is_empty());
         let out = cmds(m.handle(&[0xB0, 0x13, 0x00], &s));
         assert!(
             matches!(out[..], [Command::SetFader { value, .. }] if value == 0.0),

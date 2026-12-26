@@ -904,7 +904,16 @@ DDJFLX2.syncLong = function(
     }
 };
 
-// Store pitch fader MSB for 14-bit MIDI reconstruction.
+// Monotonic LSB estimate when an MSB arrives before (or without) its LSB,
+// so fast fader moves never jump or get stuck if the hardware omits an LSB.
+DDJFLX2.monotonicLsb = function(prevMsb, nextMsb) {
+    if (nextMsb === 0) return 0;
+    if (nextMsb === 127) return 127;
+    if (prevMsb !== undefined && nextMsb < prevMsb) return 127;
+    return 0;
+};
+
+// Store pitch fader MSB for 14-bit MIDI reconstruction and apply immediately.
 DDJFLX2.rateMSB = function(
     channel,
     control,
@@ -913,7 +922,12 @@ DDJFLX2.rateMSB = function(
     group
 ) {
     const deck = DDJFLX2.resolveDeck(group);
+    const prev = DDJFLX2.hwMSB[deck.physicalDeck].rate;
     DDJFLX2.hwMSB[deck.physicalDeck].rate = value;
+    const estLsb = DDJFLX2.monotonicLsb(prev, value);
+    const raw14 = (value << 7) + estLsb;
+    const hw01 = Math.min(1, raw14 / 0x3ffe);
+    engine.setParameter(deck.group, "rate", 1 - hw01);
 };
 
 // Combine MSB and LSB to reconstruct full 14-bit pitch value.
@@ -932,11 +946,12 @@ DDJFLX2.rateLSB = function(
     // The rate parameter maps 0..1 to rate -1..+1, so the slider top (+max)
     // corresponds to parameter 1. Soft takeover is applied by Mixxx.
     const raw14 = (rateMSB << 7) + value;
-    const hw01 = raw14 / 0x3ffe;   // 0 = pitch slider at top (+), 1 = bottom (-)
+    const hw01 = Math.min(1, raw14 / 0x3ffe);   // 0 = pitch slider at top (+), 1 = bottom (-)
     engine.setParameter(deck.group, "rate", 1 - hw01);
 };
 
-// Store volume fader MSB for 14-bit MIDI reconstruction.
+// Store volume fader MSB for 14-bit MIDI reconstruction and apply immediately
+// so slamming a fader never stalls if the controller omits an unchanged LSB.
 DDJFLX2.volumeMSB = function(
     channel,
     control,
@@ -945,7 +960,12 @@ DDJFLX2.volumeMSB = function(
     group
 ) {
     const deck = DDJFLX2.resolveDeck(group);
+    const prev = DDJFLX2.hwMSB[deck.physicalDeck].volume;
     DDJFLX2.hwMSB[deck.physicalDeck].volume = value;
+    const estLsb = DDJFLX2.monotonicLsb(prev, value);
+    const vol = ((value << 7) + estLsb) / 0x3fff;
+    DDJFLX2.handleSmartFaderVolume(deck, vol);
+    engine.setParameter(deck.group, "volume", vol);
 };
 
 // Combine MSB and LSB to reconstruct full 14-bit volume value.
@@ -968,12 +988,27 @@ DDJFLX2.volumeLSB = function(
     engine.setParameter(deck.group, "volume", vol);
 };
 
-// Store EQ MSB for 14-bit reconstruction.
+// Store EQ MSB for 14-bit reconstruction and apply immediately.
 // Deck is derived from the MIDI status byte (0xB0 = deck 1, 0xB1 = deck 2)
 // because script.deckFromGroup() does not work with EQ rack group names.
 DDJFLX2.eqMSB = function(channel, control, value, status, _group) {
     const physicalDeck = (status & 0x0F) + 1;
+    const prev = DDJFLX2.hwMSB[physicalDeck][control];
     DDJFLX2.hwMSB[physicalDeck][control] = value;
+    const virtualDeck = DDJFLX2.vDeckNo[physicalDeck];
+    const vgroup = `[Channel${virtualDeck}]`;
+    const eqGroup = `[EqualizerRack1_${vgroup}_Effect1]`;
+    const estLsb = DDJFLX2.monotonicLsb(prev, value);
+    const combined = ((value << 7) + estLsb) / 0x3fff;
+    let eq;
+    if (control === 0x07) {
+        eq = 3;
+    } else if (control === 0x0B) {
+        eq = 2;
+    } else {
+        eq = 1;
+    }
+    engine.setParameter(eqGroup, `parameter${eq}`, combined);
 };
 
 // Combine MSB and LSB to reconstruct full 14-bit EQ value.

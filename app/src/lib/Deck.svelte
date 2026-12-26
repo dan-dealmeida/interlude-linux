@@ -180,7 +180,10 @@
   // #6 (UI audit flag): whether the on-screen Cue button is held, so the play button can show a cue preview.
   let cueHeld = $state(false);
 
+  const TOUCH_HOLD_MS = 150;
   let lastTouch = 0;
+  let pitchSyncTick = $state(0);
+  let pitchSyncTimer;
 
   // The controller's tempo fader, while it waits to pick up the tempo:
   // where it sits on this fader's scale.
@@ -195,12 +198,18 @@
 
   // Keep the pitch fader in step when the engine changes the rate itself
   // (SYNC, or a controller), widening the range if the new rate doesn't
-  // fit. Ignores the engine for a moment after the fader moves, since the
-  // engine's reported rate lags the fader by a frame or two.
+  // fit. Ignores the engine briefly after a UI drag, then re-syncs so the
+  // fader always converges to the engine's true rate.
   $effect(() => {
+    void pitchSyncTick;
     const rate = d.rate;
     untrack(() => {
-      if (performance.now() - lastTouch < 500) return;
+      const left = TOUCH_HOLD_MS - (performance.now() - lastTouch);
+      if (left > 0) {
+        clearTimeout(pitchSyncTimer);
+        pitchSyncTimer = setTimeout(() => { pitchSyncTick += 1; }, Math.ceil(left) + 5);
+        return;
+      }
       if (Math.abs(1 - pitch * range - rate) < 1e-6) return;
       let r = range;
       while (Math.abs(1 - rate) > r + 1e-9 && r < RANGES[RANGES.length - 1]) r = RANGES[RANGES.indexOf(r) + 1];
@@ -210,6 +219,7 @@
       }
       pitch = Math.max(-1, Math.min(1, (1 - rate) / r));
     });
+    return () => clearTimeout(pitchSyncTimer);
   });
 
   // Steps to the next range, keeping the tempo where it is if it fits
