@@ -50,15 +50,41 @@ fn default_folder(lib: &Library) -> Option<String> {
     crate::paths::music_dir().map(|d| d.join("Interlude").display().to_string())
 }
 
-fn tool_available(bin: &str) -> bool {
+/// Finds `bin` on PATH or in common macOS/Linux user install folders
+/// (macOS `.app` bundles launched from Finder do not inherit Homebrew's PATH).
+fn find_tool(bin: &str) -> Option<PathBuf> {
     let flag = if bin == "ffmpeg" { "-version" } else { "--version" };
-    Command::new(bin)
-        .arg(flag)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let works = |candidate: &Path| {
+        Command::new(candidate)
+            .arg(flag)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    if works(Path::new(bin)) {
+        return Some(PathBuf::from(bin));
+    }
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local/bin"));
+    }
+    for dir in dirs {
+        let p = dir.join(bin);
+        if p.is_file() && works(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn tool_available(bin: &str) -> bool {
+    find_tool(bin).is_some()
 }
 
 #[derive(Serialize)]
@@ -191,9 +217,9 @@ pub async fn youtube_search(query: String) -> Result<Vec<YoutubeResult>, String>
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        if !tool_available("yt-dlp") {
+        let Some(yt_dlp) = find_tool("yt-dlp") else {
             return Err("yt-dlp is not installed. Install yt-dlp and ffmpeg to search and download from YouTube.".into());
-        }
+        };
 
         let target = if looks_like_url(&q) {
             if q.starts_with("http://") || q.starts_with("https://") {
@@ -205,7 +231,7 @@ pub async fn youtube_search(query: String) -> Result<Vec<YoutubeResult>, String>
             format!("ytsearch10:{q}")
         };
 
-        let output = Command::new("yt-dlp")
+        let output = Command::new(&yt_dlp)
             .args([
                 "--flat-playlist",
                 "--dump-json",
@@ -273,12 +299,12 @@ pub async fn youtube_download(
     let title_for_task = title.clone();
 
     let final_path = tauri::async_runtime::spawn_blocking(move || {
-        if !tool_available("yt-dlp") {
+        let Some(yt_dlp) = find_tool("yt-dlp") else {
             return Err("yt-dlp is not installed.".into());
-        }
-        if !tool_available("ffmpeg") {
+        };
+        let Some(ffmpeg) = find_tool("ffmpeg") else {
             return Err("ffmpeg is not installed (needed to convert to MP3).".into());
-        }
+        };
 
         emit_progress(&app_for_task, &id_for_task, "downloading", Some(0.0));
 
@@ -287,7 +313,11 @@ pub async fn youtube_download(
             .display()
             .to_string();
 
-        let mut child = Command::new("yt-dlp")
+        let mut cmd = Command::new(&yt_dlp);
+        if let Some(ffmpeg_dir) = ffmpeg.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cmd.arg("--ffmpeg-location").arg(ffmpeg_dir);
+        }
+        let mut child = cmd
             .args([
                 "-x",
                 "--audio-format",
